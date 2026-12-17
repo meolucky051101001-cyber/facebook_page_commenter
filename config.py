@@ -1,3 +1,4 @@
+import io
 import os
 import re
 import tempfile
@@ -5,70 +6,79 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
+from dotenv.parser import parse_stream
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
-_ENCRYPTION_KEY_LINE_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?ENCRYPTION_KEY[ \t]*=(.*)$")
+_ENCRYPTION_KEY_LINE_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?ENCRYPTION_KEY[ \t]*=")
+_LEADING_BLANK_LINES_RE = re.compile(r"^(?:[ \t]*\r?\n)*")
 
 
-def _effective_env_value(raw_value: str) -> str:
-    """Extract the effective value portion of a .env assignment line."""
-    value = raw_value.strip()
-    if value.startswith("#"):
-        return ""
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        return value[1:-1].strip()
-    if " #" in value or "\t#" in value:
-        value = re.split(r"[ \t]+#", value, maxsplit=1)[0].strip()
-    return value
+def _split_trailing_eol(text: str) -> str:
+    if text.endswith("\r\n"):
+        return "\r\n"
+    if text.endswith("\n"):
+        return "\n"
+    if text.endswith("\r"):
+        return "\r"
+    return ""
 
 
 def _persist_encryption_key(env_file: Path, new_key: str) -> None:
     """Persist a bootstrapped ENCRYPTION_KEY in place without duplicating empty lines."""
-    existing = env_file.read_bytes().decode("utf-8") if env_file.exists() else ""
+    raw_bytes = env_file.read_bytes() if env_file.exists() else b""
+    has_bom = raw_bytes.startswith(b"\xef\xbb\xbf")
+    existing = raw_bytes.decode("utf-8-sig")
     newline = "\r\n" if "\r\n" in existing else "\n"
-    lines = existing.splitlines(keepends=True)
 
-    updated_lines = []
+    updated_chunks = []
     replaced = False
-    for line in lines:
-        stripped_eol = line.rstrip("\r\n")
-        eol = line[len(stripped_eol):]
-        match = _ENCRYPTION_KEY_LINE_RE.match(stripped_eol)
-        if match is None:
-            updated_lines.append(line)
+    for binding in parse_stream(io.StringIO(existing)):
+        chunk = binding.original.string
+        if binding.error:
+            if any(_ENCRYPTION_KEY_LINE_RE.match(line) for line in chunk.splitlines()):
+                raise RuntimeError(
+                    "File .env có dòng ENCRYPTION_KEY không hợp lệ; từ chối ghi đè khóa mã hóa."
+                )
+            updated_chunks.append(chunk)
             continue
-        if _effective_env_value(match.group(1)):
+        if binding.key != "ENCRYPTION_KEY":
+            updated_chunks.append(chunk)
+            continue
+        if (binding.value or "").strip():
             raise RuntimeError(
                 "File .env đã có ENCRYPTION_KEY nhưng không khớp môi trường; từ chối ghi đè khóa mã hóa."
             )
+        leading_blanks = _LEADING_BLANK_LINES_RE.match(chunk).group(0)
         if not replaced:
-            updated_lines.append(f"ENCRYPTION_KEY={new_key}{eol or newline}")
+            eol = _split_trailing_eol(chunk)
+            updated_chunks.append(f"{leading_blanks}ENCRYPTION_KEY={new_key}{eol or newline}")
             replaced = True
+        elif leading_blanks:
+            updated_chunks.append(leading_blanks)
 
     if not replaced:
-        if updated_lines and not updated_lines[-1].endswith(("\n", "\r")):
-            updated_lines[-1] += newline
-        updated_lines.append(f"ENCRYPTION_KEY={new_key}{newline}")
+        if updated_chunks and not updated_chunks[-1].endswith(("\n", "\r")):
+            updated_chunks[-1] += newline
+        updated_chunks.append(f"ENCRYPTION_KEY={new_key}{newline}")
 
-    content = "".join(updated_lines)
+    content = "".join(updated_chunks)
+    encoded = (b"\xef\xbb\xbf" if has_bom else b"") + content.encode("utf-8")
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
+            mode="wb",
             dir=env_file.parent,
             prefix=f".{env_file.name}.",
             suffix=".tmp",
             delete=False,
         ) as f:
             tmp_path = Path(f.name)
-            f.write(content)
+            f.write(encoded)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, env_file)
-    except OSError:
+    except BaseException:
         if tmp_path is not None:
             try:
                 tmp_path.unlink(missing_ok=True)
@@ -113,6 +123,7 @@ if not ENCRYPTION_KEY:
     except OSError:
         raise RuntimeError("Không lưu được khóa mã hóa; đã dừng khởi động.") from None
     ENCRYPTION_KEY = new_key
+    os.environ["ENCRYPTION_KEY"] = new_key
 try:
     Fernet(ENCRYPTION_KEY.encode("utf-8"))
 except (TypeError, ValueError):

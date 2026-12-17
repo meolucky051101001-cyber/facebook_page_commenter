@@ -1,18 +1,18 @@
 """Shared runtime gates, entirely on temp DBs and synthetic sessions."""
 import asyncio
-from contextlib import closing
 import json
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-from cryptography.fernet import Fernet
 import pytest
+from cryptography.fernet import Fernet
 
 import app
 import browser_safety
@@ -23,8 +23,8 @@ import meta_client
 import operations
 import scheduler
 import submit_control
-from test_dispatch import add_customer_comment
 from test_auto_comment_fixes import queue_due
+from test_dispatch import add_customer_comment
 
 
 def _config_process(tmp_path, key=None, *, dotenv_disabled=True, script=None):
@@ -37,8 +37,16 @@ def _config_process(tmp_path, key=None, *, dotenv_disabled=True, script=None):
     if key is not None:
         environment["ENCRYPTION_KEY"] = key
     code = script or "import runpy; runpy.run_path('config.py'); print('configured')"
-    return subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=environment,
-                          capture_output=True, text=True, encoding="utf-8", timeout=15)
+    return subprocess.run(
+        [sys.executable, "-c", code],
+        check=False,
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
 
 
 @pytest.mark.parametrize("key", [None, "", "   "])
@@ -116,6 +124,10 @@ def test_bootstrap_updates_existing_empty_encryption_key_in_place(tmp_path):
         "ENCRYPTION_KEY=   \nENCRYPTION_KEY=\"\"\nTASK_TICK_SEC=20\n",
         "ENCRYPTION_KEY=''  \nTASK_TICK_SEC=20",
         "ENCRYPTION_KEY=   # auto generated\nTASK_TICK_SEC=20\n",
+        "ENCRYPTION_KEY=\"\" # auto generated\nTASK_TICK_SEC=20\n",
+        "ENCRYPTION_KEY='' # auto generated\nTASK_TICK_SEC=20\n",
+        "ENCRYPTION_KEY=\"   \" # auto generated\nTASK_TICK_SEC=20\n",
+        "OTHER=\"line1\nENCRYPTION_KEY=not-active\nline3\"\nENCRYPTION_KEY=\nTASK_TICK_SEC=20\n",
         "# ENCRYPTION_KEY=\nMETA_APP_ID=synthetic",
         "",
     ],
@@ -126,30 +138,93 @@ def test_bootstrap_handles_edge_case_env_templates_without_duplicates(tmp_path, 
     assert result.returncode == 0
 
     lines = (tmp_path / ".env").read_text(encoding="utf-8").splitlines()
-    active_key_lines = [line for line in lines if line.lstrip().startswith("ENCRYPTION_KEY=")]
+    active_key_lines = [
+        line for line in lines
+        if line.lstrip().startswith("ENCRYPTION_KEY=") and line != "ENCRYPTION_KEY=not-active"
+    ]
     assert len(active_key_lines) == 1
     assert Fernet(active_key_lines[0].split("=", 1)[1].encode("utf-8"))
     if "# ENCRYPTION_KEY=" in seed_env:
         assert "# ENCRYPTION_KEY=" in lines
+    if "ENCRYPTION_KEY=not-active" in seed_env:
+        assert "ENCRYPTION_KEY=not-active" in lines
+
+
+def test_bootstrap_updates_utf8_bom_empty_key_in_place(tmp_path):
+    (tmp_path / ".env").write_bytes(b"\xef\xbb\xbfENCRYPTION_KEY=\r\nTASK_TICK_SEC=20\r\n")
+    first = _config_process(
+        tmp_path,
+        dotenv_disabled=False,
+        script="import runpy; print(runpy.run_path('config.py')['ENCRYPTION_KEY'])",
+    )
+    second = _config_process(
+        tmp_path,
+        dotenv_disabled=False,
+        script="import runpy; print(runpy.run_path('config.py')['ENCRYPTION_KEY'])",
+    )
+    assert first.returncode == second.returncode == 0
+    assert first.stdout.strip() == second.stdout.strip()
+    assert Fernet(first.stdout.strip().encode("utf-8"))
+
+    raw = (tmp_path / ".env").read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf")
+    lines = raw.decode("utf-8-sig").splitlines()
+    assert len([line for line in lines if line.startswith("ENCRYPTION_KEY=")]) == 1
+    assert lines[0] == f"ENCRYPTION_KEY={first.stdout.strip()}"
+    assert lines[1] == "TASK_TICK_SEC=20"
+
+
+def test_bootstrap_syncs_os_environ_for_in_process_reload(tmp_path):
+    (tmp_path / ".env").write_text("META_APP_ID=synthetic\nENCRYPTION_KEY=\n", encoding="utf-8")
+    script = """import importlib, os
+import config
+first_key = config.ENCRYPTION_KEY
+assert os.environ.get('ENCRYPTION_KEY') == first_key
+reloaded = importlib.reload(config)
+assert reloaded.ENCRYPTION_KEY == first_key
+print('reloaded')
+"""
+    result = _config_process(tmp_path, dotenv_disabled=False, script=script)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "reloaded"
 
 
 @pytest.mark.parametrize(
-    "template",
+    "template_bytes",
     [
-        "META_APP_ID=synthetic\nENCRYPTION_KEY={existing}\n",
-        "ENCRYPTION_KEY=\nMETA_APP_ID=synthetic\nENCRYPTION_KEY={existing}\n",
+        b"META_APP_ID=synthetic\nENCRYPTION_KEY={existing}\n",
+        b"ENCRYPTION_KEY=\nMETA_APP_ID=synthetic\nENCRYPTION_KEY={existing}\n",
+        b"\xef\xbb\xbfENCRYPTION_KEY={existing}\r\nTASK_TICK_SEC=20\r\n",
+        b"ENCRYPTION_KEY=#{existing}\n",
+        b'ENCRYPTION_KEY="{existing}\nTASK_TICK_SEC=20\n',
     ],
 )
-def test_bootstrap_refuses_to_overwrite_existing_nonempty_key_in_dotenv(tmp_path, template):
+def test_bootstrap_refuses_to_overwrite_existing_nonempty_key_in_dotenv(tmp_path, template_bytes):
     existing_key = Fernet.generate_key().decode("utf-8")
-    original = template.format(existing=existing_key)
-    (tmp_path / ".env").write_text(original, encoding="utf-8")
+    original = template_bytes.replace(b"{existing}", existing_key.encode("utf-8"))
+    (tmp_path / ".env").write_bytes(original)
     # Explicit empty env var prevents load_dotenv() from populating ENCRYPTION_KEY.
     result = _config_process(tmp_path, key="", dotenv_disabled=False)
     assert result.returncode != 0
     assert "RuntimeError" in result.stderr
     assert existing_key not in result.stdout + result.stderr
-    assert (tmp_path / ".env").read_text(encoding="utf-8") == original
+    assert (tmp_path / ".env").read_bytes() == original
+
+
+def test_bootstrap_write_oserror_cleans_temp_file_and_fails_statically(tmp_path):
+    original = b"META_APP_ID=synthetic\r\nENCRYPTION_KEY=\r\n"
+    (tmp_path / ".env").write_bytes(original)
+    script = """import os, runpy
+def fail_replace(src, dst):
+    raise PermissionError('synthetic access denied')
+os.replace = fail_replace
+runpy.run_path('config.py')
+"""
+    result = _config_process(tmp_path, dotenv_disabled=False, script=script)
+    assert result.returncode != 0
+    assert "Không lưu được khóa mã hóa; đã dừng khởi động." in result.stderr
+    assert (tmp_path / ".env").read_bytes() == original
+    assert list(tmp_path.glob(".*.tmp")) == []
 
 
 def test_startup_replaces_saved_running_with_persisted_pause(monkeypatch):
