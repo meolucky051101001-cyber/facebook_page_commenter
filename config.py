@@ -1,10 +1,81 @@
 import os
+import re
+import tempfile
 from pathlib import Path
-from dotenv import load_dotenv
+
 from cryptography.fernet import Fernet
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
+_ENCRYPTION_KEY_LINE_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?ENCRYPTION_KEY[ \t]*=(.*)$")
+
+
+def _effective_env_value(raw_value: str) -> str:
+    """Extract the effective value portion of a .env assignment line."""
+    value = raw_value.strip()
+    if value.startswith("#"):
+        return ""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1].strip()
+    if " #" in value or "\t#" in value:
+        value = re.split(r"[ \t]+#", value, maxsplit=1)[0].strip()
+    return value
+
+
+def _persist_encryption_key(env_file: Path, new_key: str) -> None:
+    """Persist a bootstrapped ENCRYPTION_KEY in place without duplicating empty lines."""
+    existing = env_file.read_bytes().decode("utf-8") if env_file.exists() else ""
+    newline = "\r\n" if "\r\n" in existing else "\n"
+    lines = existing.splitlines(keepends=True)
+
+    updated_lines = []
+    replaced = False
+    for line in lines:
+        stripped_eol = line.rstrip("\r\n")
+        eol = line[len(stripped_eol):]
+        match = _ENCRYPTION_KEY_LINE_RE.match(stripped_eol)
+        if match is None:
+            updated_lines.append(line)
+            continue
+        if _effective_env_value(match.group(1)):
+            raise RuntimeError(
+                "File .env đã có ENCRYPTION_KEY nhưng không khớp môi trường; từ chối ghi đè khóa mã hóa."
+            )
+        if not replaced:
+            updated_lines.append(f"ENCRYPTION_KEY={new_key}{eol or newline}")
+            replaced = True
+
+    if not replaced:
+        if updated_lines and not updated_lines[-1].endswith(("\n", "\r")):
+            updated_lines[-1] += newline
+        updated_lines.append(f"ENCRYPTION_KEY={new_key}{newline}")
+
+    content = "".join(updated_lines)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=env_file.parent,
+            prefix=f".{env_file.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, env_file)
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
 
 # Tests disable dotenv before importing any application module. Honor that flag
 # here too, including bootstrap writes (older python-dotenv versions ignore it).
@@ -13,7 +84,7 @@ if not DOTENV_DISABLED:
     if not ENV_FILE.exists():
         EXAMPLE_FILE = BASE_DIR / ".env.example"
         if EXAMPLE_FILE.exists():
-            ENV_FILE.write_text(EXAMPLE_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+            ENV_FILE.write_bytes(EXAMPLE_FILE.read_bytes())
         else:
             ENV_FILE.touch()
     load_dotenv(ENV_FILE)
@@ -38,10 +109,7 @@ if not ENCRYPTION_KEY:
     # Bootstrap only when the generated key has been persisted successfully.
     new_key = Fernet.generate_key().decode("utf-8")
     try:
-        with open(ENV_FILE, "a", encoding="utf-8") as f:
-            f.write(f"\nENCRYPTION_KEY={new_key}\n")
-            f.flush()
-            os.fsync(f.fileno())
+        _persist_encryption_key(ENV_FILE, new_key)
     except OSError:
         raise RuntimeError("Không lưu được khóa mã hóa; đã dừng khởi động.") from None
     ENCRYPTION_KEY = new_key

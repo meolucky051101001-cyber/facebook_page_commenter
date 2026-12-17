@@ -87,6 +87,71 @@ print('recovered')
     assert second.stdout.strip() == "recovered"
 
 
+def test_bootstrap_updates_existing_empty_encryption_key_in_place(tmp_path):
+    (tmp_path / ".env.example").write_bytes(
+        b"# Header\r\nMETA_APP_ID=\r\n# Key comment\r\nENCRYPTION_KEY=\r\nTASK_TICK_SEC=20\r\n"
+    )
+    first = _config_process(tmp_path, dotenv_disabled=False)
+    second = _config_process(tmp_path, dotenv_disabled=False)
+    assert first.returncode == second.returncode == 0
+
+    raw = (tmp_path / ".env").read_bytes().decode("utf-8")
+    assert "\r\r\n" not in raw
+    lines = raw.splitlines()
+    key_lines = [line for line in lines if line.startswith("ENCRYPTION_KEY=")]
+    assert len(key_lines) == 1
+    key_value = key_lines[0].split("=", 1)[1]
+    assert Fernet(key_value.encode("utf-8"))
+    # Preserves line position, surrounding comments/settings, and CRLF line endings.
+    assert lines[0] == "# Header"
+    assert lines[2] == "# Key comment"
+    assert lines[3].startswith("ENCRYPTION_KEY=")
+    assert lines[4] == "TASK_TICK_SEC=20"
+    assert "\r\n" in raw
+
+
+@pytest.mark.parametrize(
+    "seed_env",
+    [
+        "ENCRYPTION_KEY=   \nENCRYPTION_KEY=\"\"\nTASK_TICK_SEC=20\n",
+        "ENCRYPTION_KEY=''  \nTASK_TICK_SEC=20",
+        "ENCRYPTION_KEY=   # auto generated\nTASK_TICK_SEC=20\n",
+        "# ENCRYPTION_KEY=\nMETA_APP_ID=synthetic",
+        "",
+    ],
+)
+def test_bootstrap_handles_edge_case_env_templates_without_duplicates(tmp_path, seed_env):
+    (tmp_path / ".env").write_text(seed_env, encoding="utf-8")
+    result = _config_process(tmp_path, dotenv_disabled=False)
+    assert result.returncode == 0
+
+    lines = (tmp_path / ".env").read_text(encoding="utf-8").splitlines()
+    active_key_lines = [line for line in lines if line.lstrip().startswith("ENCRYPTION_KEY=")]
+    assert len(active_key_lines) == 1
+    assert Fernet(active_key_lines[0].split("=", 1)[1].encode("utf-8"))
+    if "# ENCRYPTION_KEY=" in seed_env:
+        assert "# ENCRYPTION_KEY=" in lines
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "META_APP_ID=synthetic\nENCRYPTION_KEY={existing}\n",
+        "ENCRYPTION_KEY=\nMETA_APP_ID=synthetic\nENCRYPTION_KEY={existing}\n",
+    ],
+)
+def test_bootstrap_refuses_to_overwrite_existing_nonempty_key_in_dotenv(tmp_path, template):
+    existing_key = Fernet.generate_key().decode("utf-8")
+    original = template.format(existing=existing_key)
+    (tmp_path / ".env").write_text(original, encoding="utf-8")
+    # Explicit empty env var prevents load_dotenv() from populating ENCRYPTION_KEY.
+    result = _config_process(tmp_path, key="", dotenv_disabled=False)
+    assert result.returncode != 0
+    assert "RuntimeError" in result.stderr
+    assert existing_key not in result.stdout + result.stderr
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == original
+
+
 def test_startup_replaces_saved_running_with_persisted_pause(monkeypatch):
     db.set_setting("automation_run_state", "running")
     monkeypatch.setattr(config, "PAUSED_BY_DEFAULT", False)
