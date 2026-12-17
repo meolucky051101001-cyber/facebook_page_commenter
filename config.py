@@ -1,19 +1,93 @@
 import os
+import re
+import tempfile
 from pathlib import Path
-from dotenv import load_dotenv
+
 from cryptography.fernet import Fernet
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
+_ENCRYPTION_KEY_LINE_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?ENCRYPTION_KEY[ \t]*=(.*)$")
 
-if not ENV_FILE.exists():
-    EXAMPLE_FILE = BASE_DIR / ".env.example"
-    if EXAMPLE_FILE.exists():
-        ENV_FILE.write_text(EXAMPLE_FILE.read_text(encoding="utf-8"), encoding="utf-8")
-    else:
-        ENV_FILE.touch()
 
-load_dotenv(ENV_FILE)
+def _effective_env_value(raw_value: str) -> str:
+    """Extract the effective value portion of a .env assignment line."""
+    value = raw_value.strip()
+    if value.startswith("#"):
+        return ""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1].strip()
+    if " #" in value or "\t#" in value:
+        value = re.split(r"[ \t]+#", value, maxsplit=1)[0].strip()
+    return value
+
+
+def _persist_encryption_key(env_file: Path, new_key: str) -> None:
+    """Persist a bootstrapped ENCRYPTION_KEY in place without duplicating empty lines."""
+    existing = env_file.read_bytes().decode("utf-8") if env_file.exists() else ""
+    newline = "\r\n" if "\r\n" in existing else "\n"
+    lines = existing.splitlines(keepends=True)
+
+    updated_lines = []
+    replaced = False
+    for line in lines:
+        stripped_eol = line.rstrip("\r\n")
+        eol = line[len(stripped_eol):]
+        match = _ENCRYPTION_KEY_LINE_RE.match(stripped_eol)
+        if match is None:
+            updated_lines.append(line)
+            continue
+        if _effective_env_value(match.group(1)):
+            raise RuntimeError(
+                "File .env đã có ENCRYPTION_KEY nhưng không khớp môi trường; từ chối ghi đè khóa mã hóa."
+            )
+        if not replaced:
+            updated_lines.append(f"ENCRYPTION_KEY={new_key}{eol or newline}")
+            replaced = True
+
+    if not replaced:
+        if updated_lines and not updated_lines[-1].endswith(("\n", "\r")):
+            updated_lines[-1] += newline
+        updated_lines.append(f"ENCRYPTION_KEY={new_key}{newline}")
+
+    content = "".join(updated_lines)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=env_file.parent,
+            prefix=f".{env_file.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, env_file)
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+# Tests disable dotenv before importing any application module. Honor that flag
+# here too, including bootstrap writes (older python-dotenv versions ignore it).
+DOTENV_DISABLED = os.getenv("PYTHON_DOTENV_DISABLED", "").lower() in ("1", "true", "yes", "on")
+if not DOTENV_DISABLED:
+    if not ENV_FILE.exists():
+        EXAMPLE_FILE = BASE_DIR / ".env.example"
+        if EXAMPLE_FILE.exists():
+            ENV_FILE.write_bytes(EXAMPLE_FILE.read_bytes())
+        else:
+            ENV_FILE.touch()
+    load_dotenv(ENV_FILE)
 
 # 1. Meta Credentials
 META_APP_ID = os.getenv("META_APP_ID", "").strip()
@@ -30,11 +104,19 @@ def has_app_credentials() -> bool:
 # 2. Encryption Key for Tokens
 ENCRYPTION_KEY = os.getenv("ENCRYPTION_KEY", "").strip()
 if not ENCRYPTION_KEY:
-    # Auto-generate a Fernet key and persist to .env
+    if DOTENV_DISABLED:
+        raise RuntimeError("Thiếu khóa mã hóa bền vững; đã dừng khởi động.")
+    # Bootstrap only when the generated key has been persisted successfully.
     new_key = Fernet.generate_key().decode("utf-8")
+    try:
+        _persist_encryption_key(ENV_FILE, new_key)
+    except OSError:
+        raise RuntimeError("Không lưu được khóa mã hóa; đã dừng khởi động.") from None
     ENCRYPTION_KEY = new_key
-    with open(ENV_FILE, "a", encoding="utf-8") as f:
-        f.write(f"\nENCRYPTION_KEY={new_key}\n")
+try:
+    Fernet(ENCRYPTION_KEY.encode("utf-8"))
+except (TypeError, ValueError):
+    raise RuntimeError("Khóa mã hóa không hợp lệ; đã dừng khởi động.") from None
 
 # 3. Intervals & Performance Settings
 POST_SCAN_INTERVAL_SEC = int(os.getenv("POST_SCAN_INTERVAL_SEC", "240"))
@@ -53,6 +135,10 @@ DAILY_COUNTER_UTC_OFFSET_HOURS = int(os.getenv("DAILY_COUNTER_UTC_OFFSET_HOURS",
 ANTIDETECT_DIR = os.getenv("ANTIDETECT_DIR", r"C:\Projects\Tools\Antidetect Python").strip()
 ANTIDETECT_AUTO_CLOSE_BROWSER = os.getenv("ANTIDETECT_AUTO_CLOSE_BROWSER", "1").strip() in ("1", "true", "yes", "on")
 ANTIDETECT_AUTO_SCAN_POSTS = os.getenv("ANTIDETECT_AUTO_SCAN_POSTS", "0").strip() in ("1", "true", "yes", "on")
+BROWSER_MAX_OPERATIONS_PER_PROFILE_PER_DAY = max(1, int(os.getenv("BROWSER_MAX_OPERATIONS_PER_PROFILE_PER_DAY", "100")))
+BROWSER_MIN_GAP_PER_PROFILE_SEC = max(1, int(os.getenv("BROWSER_MIN_GAP_PER_PROFILE_SEC", "60")))
+BROWSER_SCAN_INTERVAL_SEC = max(60, int(os.getenv("BROWSER_SCAN_INTERVAL_SEC", "900")))
+BROWSER_RESERVED_SEND_OPERATIONS = max(0, int(os.getenv("BROWSER_RESERVED_SEND_OPERATIONS", "25")))
 
 # 6. Default Google Sheet URL & Startup Mode
 DEFAULT_SHEET_URL = os.getenv("DEFAULT_SHEET_URL", "").strip()
